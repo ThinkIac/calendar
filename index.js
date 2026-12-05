@@ -7,11 +7,22 @@
 //   calendar_*     → MCP tools
 //
 // The 60s tick (scanCalendar) emits calendar:reminder_due and calendar:started.
-// Events are the integration contract.
+// Events are the integration contract: since Phase 1 of the Tasks + Calendar +
+// Flows integration, lifecycle facts are ALSO emitted under the catalog names
+// (calendar:event.created/updated/deleted) wrapped in the common envelope
+// (lib/integration-envelope.js), and tasks:task.* events are consumed to keep
+// focus blocks in sync (lib/focus-blocks.js).
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getProxy, dispatchEvent } from 'logos';
+import { getProxy, dispatchEvent, on } from 'logos';
 import { runAgentTask } from '../agent/host/logos/index.js';
+import {
+  CATALOG_EVENTS, LEGACY_EVENTS, buildEnvelope, fingerprint, idempotencyKeyFor,
+} from './lib/integration-envelope.js';
+import { resolveIntegrationSettings } from './lib/integration-settings.js';
+import {
+  TASK_EVENT_ACTIONS, normalizeTaskEvent, handleTaskEvent,
+} from './lib/focus-blocks.js';
 import {
   RECURRENCES, normalizeRecurrence, isRecurring, expandEvent,
   parseExdates, serializeExdates, occurrenceId, parseOccurrenceId,
@@ -32,6 +43,12 @@ const TICK = (globalThis[STATE_KEY('tick')] ||= { interval: null });
 const DEFAULT_CALENDAR = { name: 'Personal', color: '#38bdf8' };
 const DEFAULT_DURATION_MS = 60 * 60 * 1000;
 const STATUSES = ['confirmed', 'cancelled'];
+const EVENT_KINDS = ['meeting', 'focus', 'prep', 'personal'];
+
+function toKind(value, fallback = 'meeting') {
+  const v = String(value ?? '').trim().toLowerCase();
+  return EVENT_KINDS.includes(v) ? v : fallback;
+}
 
 /* ───────── Seed (idempotente) ───────── */
 
@@ -130,6 +147,13 @@ function withDefaults(data = {}) {
     source: String(data.source ?? '').trim() || 'manual',
     externalId: data.externalId ?? null,
     status: toStatus(data.status),
+    // Fase 1 (integração Tasks + Calendar + Flows): kind/sourceTaskId/
+    // originFlowId são o modelo compartilhado da especificação (seção 4).
+    // Eventos manuais nascem como meeting; bloqueios de foco e preparos
+    // são criados pela automação com kind focus/prep.
+    kind: toKind(data.kind),
+    sourceTaskId: data.sourceTaskId ? String(data.sourceTaskId) : null,
+    originFlowId: data.originFlowId ? String(data.originFlowId) : null,
   };
 }
 
@@ -164,6 +188,10 @@ function serialize(ev) {
     externalId: ev.externalId ?? null,
     createdAt: ev.createdAt ?? null,
     updatedAt: ev.updatedAt ?? null,
+    // Modelo compartilhado da integração (especificação seção 4).
+    kind: ev.kind || 'meeting',
+    sourceTaskId: ev.sourceTaskId ?? null,
+    originFlowId: ev.originFlowId ?? null,
   };
   // Ocorrência expandida de uma série: `id` é o id da OCORRÊNCIA
   // (`<eventId>@<ISO>`), estável e devolvível para pular exatamente esta data;
@@ -197,9 +225,66 @@ function toOccurrence(ev, occ) {
     source: ev.source || 'manual',
     externalId: ev.externalId ?? null,
     status: ev.status || 'confirmed',
+    kind: ev.kind || 'meeting',
+    sourceTaskId: ev.sourceTaskId ?? null,
+    originFlowId: ev.originFlowId ?? null,
     createdAt: ev.createdAt ?? null,
     updatedAt: ev.updatedAt ?? null,
   };
+}
+
+/* ───────── Eventos de integração (Fase 1) ─────────
+ * Emissão dupla, aditiva e sem quebra (especificação seção 3):
+ *   - o nome LEGADO (calendar:created/...) sai com o payload plano original;
+ *   - o nome do CATÁLOGO (calendar:event.created/...) sai com o envelope
+ *     comum (id, version, occurredAt, source, actor, correlationId,
+ *     idempotencyKey, data).
+ * `ctx` propaga a cadeia de causalidade quando a escrita nasce de outro
+ * evento (ex.: bloqueio de foco criado a partir de tasks:task.created):
+ * correlationId e actor vêm do evento de origem; sem ctx, o envelope usa
+ * os defaults (actor user/unknown, correlationId novo). */
+
+const CATALOG_FIELD_NAMES = { startAt: 'startsAt', endAt: 'endsAt' };
+
+function catalogField(field) {
+  return CATALOG_FIELD_NAMES[field] ?? field;
+}
+
+function catalogValue(field, value) {
+  if (value === undefined) return null;
+  if (field === 'tags') return Array.isArray(value) ? value : tagsToArray(value);
+  if (value instanceof Date || typeof value?.toISOString === 'function') return value.toISOString();
+  return value ?? null;
+}
+
+/* Payload mínimo do catálogo para created: os nomes de campo do contrato
+ * (eventId, startsAt, endsAt, attendeeIds) diferem dos nomes de
+ * armazenamento (id, startAt, endAt) — a conversão vive aqui, num só lugar.
+ * attendeeIds ainda não existe no modelo (Person é só referência nesta
+ * fase); sai como lista vazia até haver participantes. */
+function catalogEventData(ev) {
+  const data = {
+    eventId: ev.id,
+    title: ev.title,
+    startsAt: ev.startAt?.toISOString?.() ?? ev.startAt ?? null,
+    endsAt: ev.endAt?.toISOString?.() ?? ev.endAt ?? null,
+    attendeeIds: [],
+  };
+  if (ev.sourceTaskId) data.sourceTaskId = ev.sourceTaskId;
+  return data;
+}
+
+async function emitIntegrationEvent({ legacyName, catalogName, entityId, flatPayload, data, ctx = {} }) {
+  if (legacyName) await dispatchEvent(legacyName, flatPayload);
+  if (!catalogName) return;
+  await dispatchEvent(catalogName, buildEnvelope({
+    name: catalogName,
+    entityId,
+    data,
+    actor: ctx.actor,
+    correlationId: ctx.correlationId,
+    idempotencyKey: ctx.idempotencyKey,
+  }));
 }
 
 /* ───────── Calendários ───────── */
@@ -221,12 +306,29 @@ async function handleCreateCalendar(data = {}) {
 
 /* ───────── Eventos (CRUD) ───────── */
 
-async function handleCreateEvent(input) {
+async function handleCreateEvent(input, emitCtx = {}) {
   await ensureSeeded();
   const data = input?.data ?? input ?? {};
   const db = getProxy('calendar');
+  // Guarda de unicidade do bloqueio de foco: nunca dois bloqueios para a
+  // mesma tarefa. Criar com sourceTaskId + kind focus atualiza o bloqueio
+  // existente em vez de criar um segundo — vale para qualquer chamador
+  // (tool, rota ou sincronização com o Tasks), não só para o consumidor
+  // de eventos. Sem sourceTaskId o comportamento não muda.
+  if (data.sourceTaskId && toKind(data.kind) === 'focus') {
+    const existing = db.event.query({ sourceTaskId: String(data.sourceTaskId) })
+      .find(ev => (ev.kind || 'meeting') === 'focus');
+    if (existing) return handleUpdateEvent(existing.id, data, emitCtx);
+  }
   const ev = await db.event.push(withDefaults(data));
-  await dispatchEvent('calendar:created', eventPayload(ev));
+  await emitIntegrationEvent({
+    legacyName: LEGACY_EVENTS.created,
+    catalogName: CATALOG_EVENTS.created,
+    entityId: ev.id,
+    flatPayload: eventPayload(ev),
+    data: catalogEventData(ev),
+    ctx: emitCtx,
+  });
   // Série recorrente com lembrete ganha uma cron no scheduler (ver lib/reminders.js
   // para o porquê da divisão). Nunca lança — a agenda funciona sem o scheduler.
   await syncReminderCron(ev);
@@ -240,9 +342,11 @@ const UPDATABLE = [
   'calendarId', 'title', 'description', 'startAt', 'endAt', 'allDay',
   'location', 'recurrence', 'recurrenceUntil', 'exdates', 'reminderMinutes',
   'tags', 'source', 'externalId', 'status',
+  // Fase 1 (integração): modelo compartilhado da especificação (seção 4).
+  'kind', 'sourceTaskId', 'originFlowId',
 ];
 
-async function handleUpdateEvent(id, changes = {}) {
+async function handleUpdateEvent(id, changes = {}, emitCtx = {}) {
   const db = getProxy('calendar');
   const ev = db.event[id];
   if (!ev) throw new Error(`Event ${id} not found`);
@@ -272,6 +376,9 @@ async function handleUpdateEvent(id, changes = {}) {
       case 'exdates': patch.exdates = serializeExdates(changes.exdates); break;
       case 'tags': patch.tags = tagsToCsv(changes.tags); break;
       case 'status': patch.status = toStatus(changes.status, prevStatus); break;
+      case 'kind': patch.kind = toKind(changes.kind, ev.kind || 'meeting'); break;
+      case 'sourceTaskId': patch.sourceTaskId = changes.sourceTaskId ? String(changes.sourceTaskId) : null; break;
+      case 'originFlowId': patch.originFlowId = changes.originFlowId ? String(changes.originFlowId) : null; break;
       default: patch[key] = changes[key] ?? null;
     }
   }
@@ -301,9 +408,41 @@ async function handleUpdateEvent(id, changes = {}) {
   // O setter do RecordProxy é async e não pode ser await-ado; o valor em memória
   // muda na hora e o UPDATE completa depois. Por isso o payload é montado a
   // partir do record já atribuído, sem reler o banco.
+  // Snapshot do ANTES (só dos campos do patch): o evento `updated` do catálogo
+  // exige previous/current por campo alterado. Guardas internas
+  // (reminderFiredAt/startedNotifiedAt) ficam fora de changedFields: são
+  // detalhe do tick, não fato de domínio — um Flow não deve reagir a elas.
+  const INTERNAL_FIELDS = new Set(['reminderFiredAt', 'startedNotifiedAt']);
+  const before = {};
+  for (const key of Object.keys(patch)) before[key] = ev[key];
+
   for (const [key, value] of Object.entries(patch)) ev[key] = value;
 
-  await dispatchEvent('calendar:updated', { ...eventPayload(ev), changes: { ...patch } });
+  const changedFields = Object.keys(patch)
+    .filter(key => !INTERNAL_FIELDS.has(key))
+    .map(catalogField);
+  const previous = {};
+  const current = {};
+  for (const key of Object.keys(patch)) {
+    if (INTERNAL_FIELDS.has(key)) continue;
+    const name = catalogField(key);
+    previous[name] = catalogValue(key, before[key]);
+    current[name] = catalogValue(key, patch[key]);
+  }
+
+  await emitIntegrationEvent({
+    legacyName: LEGACY_EVENTS.updated,
+    catalogName: CATALOG_EVENTS.updated,
+    entityId: ev.id,
+    flatPayload: { ...eventPayload(ev), changes: { ...patch } },
+    data: { eventId: ev.id, changedFields, previous, current },
+    ctx: {
+      ...emitCtx,
+      idempotencyKey: emitCtx.idempotencyKey ?? idempotencyKeyFor(CATALOG_EVENTS.updated, ev.id, {
+        fingerprint: fingerprint({ changedFields, current }),
+      }),
+    },
+  });
   if (patch.status === 'cancelled' && prevStatus !== 'cancelled') {
     await dispatchEvent('calendar:cancelled', eventPayload(ev));
   }
@@ -324,13 +463,20 @@ async function handleGetEvent(id) {
 /* delete ≠ cancel: aqui é soft delete (some da listagem). Cancelar é
  * status='cancelled', o evento continua visível. Eventos distintos, de
  * propósito. */
-async function handleDeleteEvent(id) {
+async function handleDeleteEvent(id, emitCtx = {}) {
   const db = getProxy('calendar');
   const ev = db.event[id];
   if (!ev) throw new Error(`Event ${id} not found`);
   const payload = eventPayload(ev);
   await db.event.delete(id);
-  await dispatchEvent('calendar:deleted', payload);
+  await emitIntegrationEvent({
+    legacyName: LEGACY_EVENTS.deleted,
+    catalogName: CATALOG_EVENTS.deleted,
+    entityId: id,
+    flatPayload: payload,
+    data: { eventId: id, title: ev.title },
+    ctx: emitCtx,
+  });
   // Sem isso a cron do scheduler sobreviveria ao evento e notificaria para
   // sempre sobre algo que não existe mais.
   await removeReminderCron(id);
@@ -596,6 +742,86 @@ export async function scanCalendar() {
   }
 }
 
+/* ───────── Consumo de eventos do Tasks → bloqueios de foco (Fase 1) ─────────
+ * Assina tasks:task.created/updated/completed/deleted (catálogo) e, por
+ * compatibilidade, os legados tasks:created/updated/completed/deleted — o
+ * Tasks ainda emite os dois nomes nesta fase, e a deduplicação por
+ * idempotencyKey (IntegrationInbox) torna a dupla entrega inofensiva.
+ *
+ * Wiring no CARREGAMENTO do módulo (não no hook `boot`, que só roda na
+ * subida do processo): mesmo padrão do stream do tasks e das inscrições do
+ * flows. Os `off`s vivem em globalThis com chave POR DIRETÓRIO do pacote,
+ * para um hot-reload não acumular handlers duplicados — e uma cópia do
+ * pacote (calendar.bak…) não derrubar as inscrições do pacote real.
+ *
+ * Handlers do bus rodam como PIPELINE: o retorno substitui o payload do
+ * próximo handler. Os handlers daqui NÃO retornam nada (void) e nunca
+ * propagam exceção — um erro aqui não pode derrubar o dispatch do Tasks.
+ * O espelho Task.calendarEventId é preenchido pelo lado do Tasks, que
+ * consome calendar:event.created com o mesmo correlationId (especificação
+ * seção 4): este pacote nunca escreve no banco do Tasks. */
+
+const TASK_SUBSCRIPTIONS = (globalThis[STATE_KEY('task-subscriptions')] ||= { offs: [] });
+// Tarefas concluídas/canceladas pelo caminho legado (sem status no payload):
+// o Tasks emite tasks:completed ANTES de tasks:updated na mesma movimentação,
+// e sem esta marca o updated recriaria o bloqueio que o completed removeu.
+const COMPLETED_TASKS = (globalThis[STATE_KEY('tasks-completed')] ||= new Set());
+
+function taskInboxStore() {
+  const db = getProxy('calendar');
+  return {
+    findBySourceTaskId(taskId) {
+      const found = db.event.query({ sourceTaskId: String(taskId) })
+        .find(ev => (ev.kind || 'meeting') === 'focus');
+      return found ? serialize(found) : null;
+    },
+    findById(id) {
+      const ev = db.event[id];
+      return ev ? serialize(ev) : null;
+    },
+    create(data, ctx) { return handleCreateEvent(data, ctx); },
+    update(id, changes, ctx) { return handleUpdateEvent(id, changes, ctx); },
+    delete(id, ctx) { return handleDeleteEvent(id, ctx); },
+    isTaskCompleted(taskId) { return COMPLETED_TASKS.has(String(taskId)); },
+    seen(key) {
+      return db.integrationInbox.query({ idempotencyKey: key }).length > 0;
+    },
+    async remember(key, meta) {
+      await db.integrationInbox.push({
+        idempotencyKey: key,
+        eventName: meta.eventName ?? null,
+        entityId: meta.taskId ?? null,
+        correlationId: meta.correlationId ?? null,
+        receivedAt: new Date().toISOString(),
+        result: meta.outcome ?? null,
+      });
+    },
+  };
+}
+
+function wireTaskSubscriptions() {
+  for (const off of TASK_SUBSCRIPTIONS.offs) { try { off(); } catch { /* já removida no swap */ } }
+  TASK_SUBSCRIPTIONS.offs = Object.entries(TASK_EVENT_ACTIONS).map(([eventName, action]) => {
+    const off = on(eventName, (payload) => {
+      void (async () => {
+        try {
+          const task = normalizeTaskEvent(payload, eventName);
+          if (!task) return;
+          if (action === 'completed' || action === 'cancelled') COMPLETED_TASKS.add(task.taskId);
+          if (action === 'reopened' || action === 'deleted') COMPLETED_TASKS.delete(task.taskId);
+          const settings = resolveIntegrationSettings();
+          await handleTaskEvent(taskInboxStore(), settings, task);
+        } catch (err) {
+          console.error(`[calendar] Falha ao processar ${eventName}:`, err);
+        }
+      })();
+    });
+    return typeof off === 'function' ? off : null;
+  }).filter(Boolean);
+}
+
+wireTaskSubscriptions();
+
 /* ───────── Tools (MCP) ─────────
  * O bridge MCP entrega os argumentos ACHATADOS ("data.id", "filters.limit"),
  * não aninhados — daí o pick()/unflatten(). É a causa clássica de tool que
@@ -630,6 +856,9 @@ export function calendar_createEvent(input) {
    * @param {string?} data.calendarId - Calendar ID
    * @param {string?} data.recurrence - none | daily | weekly | monthly
    * @param {string?} data.recurrenceUntil - ISO-8601 recurrence end
+   * @param {string?} data.kind - meeting | focus | prep | personal (default: meeting)
+   * @param {string?} data.sourceTaskId - Task ID this event is linked to (focus blocks)
+   * @param {string?} data.originFlowId - Flow that originated this event, if any
    */
   const flat = input ?? {};
   const data = {};
@@ -677,6 +906,9 @@ export function calendar_updateEvent(input) {
    * @param {string?} data.calendarId - New calendar ID
    * @param {string?} data.recurrence - none | daily | weekly | monthly
    * @param {string?} data.recurrenceUntil - New ISO-8601 recurrence end
+   * @param {string?} data.kind - meeting | focus | prep | personal
+   * @param {string?} data.sourceTaskId - Task ID this event is linked to
+   * @param {string?} data.originFlowId - Flow that originated this event, if any
    */
   const flat = input ?? {};
   const changes = {};
