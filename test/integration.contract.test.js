@@ -1,23 +1,30 @@
-// Testes de contrato da integração Tasks + Calendar + Flows — Fase 1.
+// Testes de contrato da integração Tasks + Calendar + Flows — Fase 3.
 //
-// Cobrem o envelope comum (especificação seção 3), as settings, a
-// normalização dos eventos do Tasks (catálogo + legados) e a sincronização
-// de bloqueios de foco com deduplicação por idempotencyKey — tudo com
-// funções puras e um store falso, sem subir o runtime (os módulos não
-// importam 'logos', então `node --test` basta).
+// Cobrem o envelope canônico do kernel (especificação seção 3,
+// ThinkIac/ThinkIac#83), as settings, a normalização dos eventos do Tasks
+// (catálogo + legados) e a sincronização de bloqueios de foco com
+// deduplicação por idempotencyKey — tudo com funções puras e um store falso,
+// sem subir o runtime. O contrato vem do pacote `logos` (kernel): estes
+// testes importam os builders/validadores do kernel e os mapas de nomes do
+// pacote via lib/kernel-events.js — por isso rodam onde 'logos' resolve
+// (monorepo, `npm test --prefix apps/thinkiac/packages/calendar`).
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 import {
-  CONTRACT_VERSION,
-  CATALOG_EVENTS,
-  LEGACY_EVENTS,
-  buildEnvelope,
+  CANONICAL_EVENT_CATALOG,
+  EVENT_ENVELOPE_VERSION,
+  buildCanonicalEvent,
   fingerprint,
   idempotencyKeyFor,
-  isIntegrationEnvelope,
-} from '../lib/integration-envelope.js';
+  isCanonicalEnvelope,
+  validateCanonicalEvent,
+} from 'logos';
+import {
+  CATALOG_EVENTS,
+  LEGACY_EVENTS,
+} from '../lib/kernel-events.js';
 import {
   DEFAULT_INTEGRATION_SETTINGS,
   resolveIntegrationSettings,
@@ -34,55 +41,126 @@ const root = new URL('..', import.meta.url);
 
 /* ───────── Envelope ───────── */
 
-test('envelope: tem todos os campos do contrato, versão 1', () => {
-  const env = buildEnvelope({
+test('envelope: tem todos os campos do contrato do kernel, versão 1', () => {
+  const env = buildCanonicalEvent({
     name: CATALOG_EVENTS.created,
     entityId: 'event_123',
-    data: { eventId: 'event_123', title: 'Sync' },
+    data: {
+      eventId: 'event_123',
+      title: 'Sync',
+      startsAt: '2026-12-05T14:00:00-03:00',
+      endsAt: '2026-12-05T15:00:00-03:00',
+      attendeeIds: [],
+    },
   });
   assert.equal(env.version, 1);
-  assert.equal(env.version, CONTRACT_VERSION);
+  assert.equal(env.version, EVENT_ENVELOPE_VERSION);
   assert.match(env.id, /^evt_/);
   assert.match(env.correlationId, /^corr_/);
   assert.equal(env.name, 'calendar:event.created');
   assert.deepEqual(env.source, { package: 'calendar', entityId: 'event_123' });
-  assert.deepEqual(env.actor, { type: 'user', id: 'unknown' });
+  // Default do kernel quando ninguém informa o ator. O pacote preserva o
+  // 'unknown' da Fase 1 no emitIntegrationEvent (ver teste do index.js).
+  assert.deepEqual(env.actor, { type: 'user', id: 'user' });
   assert.equal(env.idempotencyKey, 'calendar:event_123:created:1');
   assert.equal(env.data.title, 'Sync');
   assert.ok(!Number.isNaN(Date.parse(env.occurredAt)), 'occurredAt é ISO-8601');
-  assert.equal(isIntegrationEnvelope(env), true);
-  assert.equal(isIntegrationEnvelope({ id: 'x', title: 'flat' }), false);
+  assert.equal(isCanonicalEnvelope(env), true);
+  assert.equal(isCanonicalEnvelope({ id: 'x', title: 'flat' }), false);
+  assert.deepEqual(validateCanonicalEvent(env), { ok: true, errors: [] });
 });
 
 test('envelope: propaga actor e correlationId do evento de origem', () => {
-  const env = buildEnvelope({
+  const createdData = {
+    eventId: 'event_9',
+    title: 'T',
+    startsAt: '2026-12-05T14:00:00-03:00',
+    endsAt: '2026-12-05T15:00:00-03:00',
+    attendeeIds: [],
+  };
+  const env = buildCanonicalEvent({
     name: CATALOG_EVENTS.created,
     entityId: 'event_9',
-    data: {},
+    data: createdData,
     actor: { type: 'flow', id: 'flow_1' },
     correlationId: 'corr_abc',
   });
   assert.deepEqual(env.actor, { type: 'flow', id: 'flow_1' });
   assert.equal(env.correlationId, 'corr_abc');
+  // Actor informado explicitamente é preservado — é assim que o pacote
+  // mantém o default 'unknown' da Fase 1 (ver emitIntegrationEvent).
+  const unknown = buildCanonicalEvent({
+    name: CATALOG_EVENTS.created,
+    entityId: 'event_9',
+    data: createdData,
+    actor: { type: 'user', id: 'unknown' },
+  });
+  assert.deepEqual(unknown.actor, { type: 'user', id: 'unknown' });
 });
 
 test('envelope: updated leva fingerprint — reentrega igual, update novo diferente', () => {
-  const keyA = idempotencyKeyFor(CATALOG_EVENTS.updated, 'event_1', {
+  const keyA = idempotencyKeyFor({
+    package: 'calendar',
+    entityId: 'event_1',
+    action: 'updated',
     fingerprint: fingerprint({ changedFields: ['title'], current: { title: 'A' } }),
   });
-  const keyA2 = idempotencyKeyFor(CATALOG_EVENTS.updated, 'event_1', {
+  const keyA2 = idempotencyKeyFor({
+    package: 'calendar',
+    entityId: 'event_1',
+    action: 'updated',
     fingerprint: fingerprint({ changedFields: ['title'], current: { title: 'A' } }),
   });
-  const keyB = idempotencyKeyFor(CATALOG_EVENTS.updated, 'event_1', {
+  const keyB = idempotencyKeyFor({
+    package: 'calendar',
+    entityId: 'event_1',
+    action: 'updated',
     fingerprint: fingerprint({ changedFields: ['title'], current: { title: 'B' } }),
   });
   assert.equal(keyA, keyA2, 'mesmo conteúdo, mesma chave (reentrega)');
   assert.notEqual(keyA, keyB, 'conteúdo diferente, chave diferente');
   assert.match(keyA, /^calendar:event_1:updated:1:[0-9a-f]{12}$/);
-  assert.equal(idempotencyKeyFor(CATALOG_EVENTS.deleted, 'event_1'), 'calendar:event_1:deleted:1');
+  assert.equal(
+    idempotencyKeyFor({ package: 'calendar', entityId: 'event_1', action: 'deleted' }),
+    'calendar:event_1:deleted:1',
+  );
 });
 
-test('envelope: catálogo e legados não se confundem', () => {
+test('envelope: updated exige changedFields e espelha no topo', () => {
+  const env = buildCanonicalEvent({
+    name: CATALOG_EVENTS.updated,
+    entityId: 'event_1',
+    data: {
+      eventId: 'event_1',
+      changedFields: ['title'],
+      previous: { title: 'A' },
+      current: { title: 'B' },
+    },
+  });
+  assert.deepEqual(env.changedFields, ['title']);
+  assert.deepEqual(validateCanonicalEvent(env), { ok: true, errors: [] });
+  assert.throws(
+    () => buildCanonicalEvent({
+      name: CATALOG_EVENTS.updated,
+      entityId: 'event_1',
+      data: { eventId: 'event_1', changedFields: [], previous: {}, current: {} },
+    }),
+    /changedFields não vazio/,
+  );
+  // Sem mudança no modelo compartilhado, o evento não é emitido.
+  assert.throws(
+    () => buildCanonicalEvent({
+      name: CATALOG_EVENTS.updated,
+      entityId: 'event_1',
+      data: { eventId: 'event_1' },
+      before: { title: 'A' },
+      after: { title: 'A' },
+    }),
+    /sem mudança no modelo compartilhado/,
+  );
+});
+
+test('envelope: catálogo e legados vêm do catálogo selado do kernel', () => {
   assert.deepEqual(Object.values(CATALOG_EVENTS), [
     'calendar:event.created',
     'calendar:event.updated',
@@ -93,6 +171,16 @@ test('envelope: catálogo e legados não se confundem', () => {
     'calendar:updated',
     'calendar:deleted',
   ]);
+  // O catálogo é o do kernel, compartilhado com os outros pacotes — não uma
+  // cópia local: inclui os eventos do Tasks e do Flows.
+  for (const name of Object.values(CATALOG_EVENTS)) {
+    const entry = CANONICAL_EVENT_CATALOG.find((e) => e.name === name);
+    assert.ok(entry, `${name} está no catálogo selado`);
+    assert.equal(entry.package, 'calendar');
+    assert.equal(entry.legacy, LEGACY_EVENTS[entry.action]);
+  }
+  assert.ok(CANONICAL_EVENT_CATALOG.some((e) => e.name === 'tasks:task.created'));
+  assert.ok(CANONICAL_EVENT_CATALOG.some((e) => e.name === 'flows:execution.failed'));
 });
 
 /* ───────── Settings ───────── */
@@ -124,13 +212,13 @@ test('settings: override por argumento e por env', () => {
 
 /* ───────── Normalização de eventos do Tasks ───────── */
 
-// Envelope do Tasks MONTADO À MÃO (não com buildEnvelope, que é do pacote
-// calendar e geraria chave `calendar:*`): o que importa aqui é o formato
-// do catálogo, não o emissor.
-let evtSeq = 0;
+// Envelope do Tasks MONTADO PELO KERNEL (buildCanonicalEvent, pacote
+// 'tasks'): o que importa aqui é o formato do catálogo, não o emissor.
+// Para *.updated o kernel exige changedFields/previous/current — derivados
+// dos overrides (o "antes" é o dado base, o "depois" é o dado com override).
 function catalogTaskEvent(eventName, overrides = {}) {
   const action = eventName.split('.').pop();
-  const data = {
+  const base = {
     taskId: 'task_1',
     title: 'Escrever relatório',
     status: 'todo',
@@ -138,19 +226,21 @@ function catalogTaskEvent(eventName, overrides = {}) {
     assigneeId: 'u1',
     projectId: 'p1',
     priority: 'medium',
-    ...overrides,
   };
-  return {
-    id: `evt_test_${++evtSeq}`,
+  const data = { ...base, ...overrides };
+  if (action === 'updated') {
+    const changed = Object.keys(overrides).sort();
+    data.changedFields = changed;
+    data.previous = Object.fromEntries(changed.map((key) => [key, base[key] ?? null]));
+    data.current = Object.fromEntries(changed.map((key) => [key, data[key] ?? null]));
+  }
+  return buildCanonicalEvent({
     name: eventName,
-    version: 1,
-    occurredAt: new Date().toISOString(),
-    source: { package: 'tasks', entityId: data.taskId },
+    entityId: data.taskId,
+    data,
     actor: { type: 'user', id: 'u1' },
     correlationId: 'corr_1',
-    idempotencyKey: `tasks:${data.taskId}:${action}:1`,
-    data,
-  };
+  });
 }
 
 test('normalize: envelope do catálogo (dueAt, priority medium -> normal)', () => {
@@ -380,6 +470,17 @@ test('index.js emite o catálogo, assina tasks:* e expõe kind/sourceTaskId', as
   assert.match(index, /integrationInbox/);
   assert.match(index, /sourceTaskId/);
   assert.match(index, /@param \{string\?\} data\.kind/);
+  // Fase 3: o envelope vem do kernel — nada de módulo duplicado, e o
+  // default de ator da Fase 1 ('unknown') é preservado na emissão.
+  assert.match(index, /from '\.\/lib\/kernel-events\.js'/);
+  assert.match(index, /buildCanonicalEvent\(/);
+  assert.match(index, /actor: ctx\.actor \?\? \{ type: 'user', id: 'unknown' \}/);
+  assert.doesNotMatch(index, /from '\.\/lib\/integration-envelope\.js'/);
+  assert.doesNotMatch(index, /buildEnvelope/);
+});
+
+test('lib/integration-envelope.js não existe mais (Fase 3)', async () => {
+  await assert.rejects(readFile(new URL('lib/integration-envelope.js', root), 'utf8'), /ENOENT/);
 });
 
 test('schema.prisma tem o modelo compartilhado e o inbox', async () => {

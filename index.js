@@ -9,16 +9,19 @@
 // The 60s tick (scanCalendar) emits calendar:reminder_due and calendar:started.
 // Events are the integration contract: since Phase 1 of the Tasks + Calendar +
 // Flows integration, lifecycle facts are ALSO emitted under the catalog names
-// (calendar:event.created/updated/deleted) wrapped in the common envelope
-// (lib/integration-envelope.js), and tasks:task.* events are consumed to keep
-// focus blocks in sync (lib/focus-blocks.js).
+// (calendar:event.created/updated/deleted) wrapped in the canonical envelope
+// of the Lógos kernel (lib/kernel-events.js re-exports it from 'logos'),
+// and tasks:task.* events are consumed to keep focus blocks in sync
+// (lib/focus-blocks.js). Since Phase 3 the package no longer defines its
+// own envelope: lib/integration-envelope.js was deleted.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getProxy, dispatchEvent, on } from 'logos';
 import { runAgentTask } from '../agent/host/logos/index.js';
 import {
-  CATALOG_EVENTS, LEGACY_EVENTS, buildEnvelope, fingerprint, idempotencyKeyFor,
-} from './lib/integration-envelope.js';
+  CATALOG_EVENTS, LEGACY_EVENTS, buildCanonicalEvent, eventAction,
+  fingerprint, idempotencyKeyFor,
+} from './lib/kernel-events.js';
 import { resolveIntegrationSettings } from './lib/integration-settings.js';
 import {
   TASK_EVENT_ACTIONS, normalizeTaskEvent, handleTaskEvent,
@@ -233,16 +236,21 @@ function toOccurrence(ev, occ) {
   };
 }
 
-/* ───────── Eventos de integração (Fase 1) ─────────
+/* ───────── Eventos de integração (Fase 1, contrato no kernel desde a Fase 3) ─────────
  * Emissão dupla, aditiva e sem quebra (especificação seção 3):
  *   - o nome LEGADO (calendar:created/...) sai com o payload plano original;
  *   - o nome do CATÁLOGO (calendar:event.created/...) sai com o envelope
- *     comum (id, version, occurredAt, source, actor, correlationId,
- *     idempotencyKey, data).
+ *     canônico do kernel (id, version, occurredAt, source, actor,
+ *     correlationId, idempotencyKey, data, e changedFields no topo em
+ *     *.updated), montado por buildCanonicalEvent (lib/kernel-events.js).
  * `ctx` propaga a cadeia de causalidade quando a escrita nasce de outro
  * evento (ex.: bloqueio de foco criado a partir de tasks:task.created):
  * correlationId e actor vêm do evento de origem; sem ctx, o envelope usa
- * os defaults (actor user/unknown, correlationId novo). */
+ * os defaults (actor user/unknown, correlationId novo).
+ * `updated` sem mudança no modelo compartilhado NÃO é emitido no nome do
+ * catálogo: o kernel recusa envelope `*.updated` com `changedFields` vazio
+ * (e a especificação diz que ele não é emitido). O legado acima já saiu;
+ * só o canônico é pulado. */
 
 const CATALOG_FIELD_NAMES = { startAt: 'startsAt', endAt: 'endsAt' };
 
@@ -277,11 +285,19 @@ function catalogEventData(ev) {
 async function emitIntegrationEvent({ legacyName, catalogName, entityId, flatPayload, data, ctx = {} }) {
   if (legacyName) await dispatchEvent(legacyName, flatPayload);
   if (!catalogName) return;
-  await dispatchEvent(catalogName, buildEnvelope({
+  // O kernel recusa `*.updated` sem `changedFields` — e a especificação diz
+  // que updated sem mudança no modelo compartilhado não é emitido. O legado
+  // acima já saiu; o canônico é pulado (nunca emitido vazio).
+  if (catalogName.endsWith('.updated')
+    && (!Array.isArray(data?.changedFields) || data.changedFields.length === 0)) return;
+  await dispatchEvent(catalogName, buildCanonicalEvent({
     name: catalogName,
     entityId,
     data,
-    actor: ctx.actor,
+    // O kernel usa actor { type: 'user', id: 'user' } por padrão; o pacote
+    // preserva o default da Fase 1 ({ type: 'user', id: 'unknown' }) — o
+    // runtime hoje não passa contexto de autenticação para tools/rotas.
+    actor: ctx.actor ?? { type: 'user', id: 'unknown' },
     correlationId: ctx.correlationId,
     idempotencyKey: ctx.idempotencyKey,
   }));
@@ -438,7 +454,10 @@ async function handleUpdateEvent(id, changes = {}, emitCtx = {}) {
     data: { eventId: ev.id, changedFields, previous, current },
     ctx: {
       ...emitCtx,
-      idempotencyKey: emitCtx.idempotencyKey ?? idempotencyKeyFor(CATALOG_EVENTS.updated, ev.id, {
+      idempotencyKey: emitCtx.idempotencyKey ?? idempotencyKeyFor({
+        package: 'calendar',
+        entityId: ev.id,
+        action: eventAction(CATALOG_EVENTS.updated),
         fingerprint: fingerprint({ changedFields, current }),
       }),
     },

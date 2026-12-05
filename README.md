@@ -92,11 +92,13 @@ Each event payload includes stable calendar data such as `id`, `title`, `startAt
 
 Listen through Lógos with `dispatchEvent` consumers or the runtime event subscription mechanism. Calendar itself uses `dispatchEvent('calendar:*', payload)` as its integration contract.
 
-## Contratos de integração — Tasks + Calendar + Flows (Fase 1)
+## Contratos de integração — Tasks + Calendar + Flows (Fase 1, contrato no kernel desde a Fase 3)
 
-Calendar participa da integração entre os pacotes Tasks, Calendar e Flows com um envelope comum de eventos, um modelo compartilhado e bloqueios de foco criados a partir de prazos de tarefas (especificação `thinkiac-tasks-calendar-flows.pdf`, seções 3, 4, 5.1 e 7).
+Calendar participa da integração entre os pacotes Tasks, Calendar e Flows com o envelope canônico do Lógos, um modelo compartilhado e bloqueios de foco criados a partir de prazos de tarefas (especificação `thinkiac-tasks-calendar-flows.pdf`, seções 3, 4, 5.1 e 7; proposta de governança `thinkiac-logos-governanca.pdf`, Fase 3).
 
-### Envelope comum
+### Envelope canônico (kernel)
+
+Todo evento do catálogo usa o envelope definido uma só vez no kernel — pacote `logos`, `vendor/packages/logos/src/kernel/event-envelope.ts` (ThinkIac/ThinkIac#83). O Calendar não define mais o seu próprio: `lib/integration-envelope.js` foi apagado na Fase 3 e `lib/kernel-events.js` apenas re-exporta o contrato do kernel, derivando dele os mapas `CATALOG_EVENTS` / `LEGACY_EVENTS` deste pacote.
 
 Todo evento do catálogo usa o mesmo envelope:
 
@@ -114,7 +116,7 @@ Todo evento do catálogo usa o mesmo envelope:
 }
 ```
 
-Regras: `version` só sobe em mudança incompatível; consumidores ignoram campos desconhecidos; `changedFields` é obrigatório em eventos `updated`; horários sempre em ISO 8601 com fuso. Em `updated`, a `idempotencyKey` leva um fingerprint do conteúdo (`...:updated:1:<hash>`), senão dois updates diferentes seriam indistinguíveis de uma reentrega.
+Regras: `version` só sobe em mudança incompatível; consumidores ignoram campos desconhecidos; `changedFields` é obrigatório em eventos `updated` — e o kernel o espelha no topo do envelope; horários sempre em ISO 8601 com fuso. Em `updated`, a `idempotencyKey` leva um fingerprint do conteúdo (`...:updated:1:<hash>`), senão dois updates diferentes seriam indistinguíveis de uma reentrega. Um `updated` sem mudança no modelo compartilhado não é emitido no nome do catálogo (o kernel recusa o envelope); o legado continua sendo emitido.
 
 ### Emissão dupla (sem quebra)
 
@@ -144,9 +146,11 @@ Reentrega do mesmo evento (mesma `idempotencyKey`) não cria bloqueio duplicado:
 
 Não há ainda no runtime um mecanismo de settings por pacote com UI/storage; os valores vivem como defaults em `lib/integration-settings.js`, com override por variável de ambiente. Os templates de Flows da Fase 2 carregam a sua própria configuração por Flow.
 
-### Por que o contrato vive dentro de cada pacote (e não num 4º pacote)
+### Por que o contrato vive no kernel (Fase 3)
 
-O envelope, o catálogo e os tipos são idênticos nos três pacotes por convenção — mas hoje não existe no runtime um mecanismo de dependência compartilhada entre pacotes (cada pacote só importa `logos` e arquivos relativos). Um pacote separado de contratos não seria importável pelos pacotes sem mudar o carregador do runtime, e um pacote específico `tasks-calendar-flows` violaria o princípio de generalização. Quando o runtime suportar dependências compartilhadas, `lib/integration-envelope.js` (puro, sem dependências) é o módulo a extrair para um pacote generalizado de contratos, reutilizável por qualquer pacote. Fora da Fase 1: sync com Google Calendar/Gmail, pacote memory e templates de Flows.
+Até a Fase 1, o envelope, o catálogo e os tipos eram idênticos nos três pacotes por convenção — cópias duplicadas (`lib/integration-envelope.js` aqui, `lib/contract.js` no Tasks, `lib/event-contract.js` no Flows), porque não existia um mecanismo de dependência compartilhada entre pacotes. Na Fase 3 o contrato mudou de dono: ele vive no Lógos, exportado pelo pacote `logos`, e os pacotes apenas o importam. A divergência de nomes deixou de ser um risco de revisão e virou impossibilidade estrutural.
+
+Criar um quarto pacote só de contratos continua rejeitado por enquanto: não há mecanismo de dependência compartilhada entre pacotes sem mudar o carregador, e o Lógos já é o dono natural do barramento. Se um segundo consumidor fora do kernel surgir — por exemplo memory ou sync externo — a extração volta à mesa, a partir do contrato já estabilizado no kernel. Fora da Fase 1: sync com Google Calendar/Gmail, pacote memory e templates de Flows.
 
 ## Key features
 
@@ -185,4 +189,4 @@ All stored times are normalized to UTC ISO-8601 values. The UI and natural-langu
 npm test --prefix apps/thinkiac/packages/calendar
 ```
 
-The contract test verifies the package identity, data namespace, route base, event namespace, and tool registration.
+The contract test verifies the package identity, data namespace, route base, event namespace, and tool registration. The integration contract test imports the canonical envelope from the `logos` kernel package, so it runs where `logos` resolves (monorepo).
