@@ -438,6 +438,87 @@ test('sync: completed remove bloqueio futuro; iniciado fica no histórico', asyn
   assert.equal(store2.events.size, 1);
 });
 
+test('sync: tasks:deleted legado ({id} apenas) remove o bloqueio futuro', async () => {
+  const store = fakeStore();
+  const settings = resolveIntegrationSettings();
+  const created = normalizeTaskEvent(
+    catalogTaskEvent('tasks:task.created', { dueAt: futureDue() }), 'tasks:task.created',
+  );
+  const r1 = await handleTaskEvent(store, settings, created);
+  assert.equal(r1.outcome, 'created');
+  // O Tasks emite só `tasks:deleted` com `{ id }` (handleDeleteTask): sem
+  // título, sem status, sem dueDate. É o payload mínimo — e o cenário do
+  // falso alarme de 2026-12-06, quando a verificação concluiu que o
+  // bloqueio não era removido (era: soft delete, ver o teste seguinte).
+  const deleted = normalizeTaskEvent({ id: 'task_1' }, 'tasks:deleted');
+  assert.equal(deleted?.action, 'deleted');
+  assert.equal(deleted?.taskId, 'task_1');
+  const res = await handleTaskEvent(store, settings, deleted);
+  assert.equal(res.outcome, 'removed');
+  assert.equal(res.eventId, r1.eventId);
+  assert.equal(store.events.size, 0);
+  assert.equal(await store.findBySourceTaskId('task_1'), null);
+});
+
+/* Store falso com a semântica real do Scriba: delete() é soft delete
+ * (preenche deletedAt, não apaga a linha) e as leituras filtram
+ * `deletedAt IS NULL` — o mesmo que TableProxy.query() faz. */
+function softDeleteStore() {
+  const events = new Map();
+  const inbox = new Set();
+  let seq = 0;
+  const visible = (e) => e && e.deletedAt == null;
+  return {
+    events,
+    inbox,
+    async findBySourceTaskId(taskId) {
+      return [...events.values()].find(e => e.sourceTaskId === taskId && e.kind === 'focus' && visible(e)) ?? null;
+    },
+    async findById(id) { return visible(events.get(id)) ? events.get(id) : null; },
+    async create(data) {
+      const ev = { id: `event_${++seq}`, deletedAt: null, ...data };
+      events.set(ev.id, ev);
+      return ev;
+    },
+    async update(id, changes) {
+      const ev = { ...events.get(id), ...changes };
+      events.set(id, ev);
+      return ev;
+    },
+    async delete(id) {
+      const ev = events.get(id);
+      if (!ev) return;
+      events.set(id, { ...ev, deletedAt: new Date().toISOString() });
+    },
+    isTaskCompleted: () => false,
+    async seen(key) { return inbox.has(key); },
+    async remember(key) { inbox.add(key); },
+  };
+}
+
+test('sync: tasks:deleted com store soft-delete — a linha fica, a listagem some', async () => {
+  const store = softDeleteStore();
+  const settings = resolveIntegrationSettings();
+  const created = normalizeTaskEvent(
+    catalogTaskEvent('tasks:task.created', { dueAt: futureDue() }), 'tasks:task.created',
+  );
+  const r1 = await handleTaskEvent(store, settings, created);
+  assert.equal(r1.outcome, 'created');
+  const res = await handleTaskEvent(
+    store, settings, normalizeTaskEvent({ id: 'task_1' }, 'tasks:deleted'),
+  );
+  assert.equal(res.outcome, 'removed');
+  assert.equal(res.eventId, r1.eventId);
+  // A linha CONTINUA na tabela crua (soft delete), com deletedAt preenchido…
+  assert.equal(store.events.size, 1);
+  const [row] = store.events.values();
+  assert.equal(row.id, r1.eventId);
+  assert.notEqual(row.deletedAt, null);
+  // …mas some de todas as leituras do store (o equivalente a query()).
+  assert.equal(await store.findBySourceTaskId('task_1'), null);
+  assert.equal(await store.findById(r1.eventId), null);
+});
+
 test('sync: tarefa sem prazo, prioridade baixa ou allowFocusBlocks=false não cria nada', async () => {
   const store = fakeStore();
   const settings = resolveIntegrationSettings();
@@ -480,6 +561,11 @@ test('index.js emite o catálogo, assina tasks:* e expõe kind/sourceTaskId', as
   assert.match(index, /actor: ctx\.actor \?\? \{ type: 'user', id: 'unknown' \}/);
   assert.doesNotMatch(index, /from '\.\/lib\/integration-envelope\.js'/);
   assert.doesNotMatch(index, /buildEnvelope/);
+  // Um delete que não afeta nenhuma linha é erro, não noop silencioso
+  // (falso alarme de 2026-12-06: sem esta guarda, uma remoção que não
+  // removeu nada passaria despercebida).
+  assert.match(index, /if \(!await db\.event\.delete\(id\)\)/);
+  assert.match(index, /could not be deleted/);
 });
 
 test('lib/integration-envelope.js não existe mais (Fase 3)', async () => {

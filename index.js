@@ -487,7 +487,15 @@ async function handleDeleteEvent(id, emitCtx = {}) {
   const ev = db.event[id];
   if (!ev) throw new Error(`Event ${id} not found`);
   const payload = eventPayload(ev);
-  await db.event.delete(id);
+  // O delete do Scriba é soft delete quando a tabela tem deletedAt (o caso
+  // do Event): a linha CONTINUA na tabela com deletedAt preenchido e some
+  // das listagens (query() filtra deletedAt IS NULL) — ver o comentário em
+  // removeFutureFocusBlock (lib/focus-blocks.js). Um delete que não afeta
+  // nenhuma linha é erro, não noop silencioso: sem esta guarda, uma remoção
+  // que não removeu nada passaria despercebida.
+  if (!await db.event.delete(id)) {
+    throw new Error(`Event ${id} could not be deleted`);
+  }
   await emitIntegrationEvent({
     legacyName: LEGACY_EVENTS.deleted,
     catalogName: CATALOG_EVENTS.deleted,
