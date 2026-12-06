@@ -92,6 +92,62 @@ Each event payload includes stable calendar data such as `id`, `title`, `startAt
 
 Listen through Lógos with `dispatchEvent` consumers or the runtime event subscription mechanism. Calendar itself uses `dispatchEvent('calendar:*', payload)` as its integration contract.
 
+## Contratos de integração — Tasks + Calendar + Flows (Fase 1)
+
+Calendar participa da integração entre os pacotes Tasks, Calendar e Flows com um envelope comum de eventos, um modelo compartilhado e bloqueios de foco criados a partir de prazos de tarefas (especificação `thinkiac-tasks-calendar-flows.pdf`, seções 3, 4, 5.1 e 7).
+
+### Envelope comum
+
+Todo evento do catálogo usa o mesmo envelope:
+
+```json
+{
+  "id": "evt_...",
+  "name": "calendar:event.created",
+  "version": 1,
+  "occurredAt": "2026-12-05T14:30:00-03:00",
+  "source": { "package": "calendar", "entityId": "event_123" },
+  "actor": { "type": "user", "id": "..." },
+  "correlationId": "corr_...",
+  "idempotencyKey": "calendar:event_123:created:1",
+  "data": { "eventId": "event_123", "title": "Sync", "...": "..." }
+}
+```
+
+Regras: `version` só sobe em mudança incompatível; consumidores ignoram campos desconhecidos; `changedFields` é obrigatório em eventos `updated`; horários sempre em ISO 8601 com fuso. Em `updated`, a `idempotencyKey` leva um fingerprint do conteúdo (`...:updated:1:<hash>`), senão dois updates diferentes seriam indistinguíveis de uma reentrega.
+
+### Emissão dupla (sem quebra)
+
+Os eventos legados (`calendar:created`, `calendar:updated`, `calendar:deleted`) continuam sendo emitidos com o payload plano original. Os nomes do catálogo (`calendar:event.created`, `calendar:event.updated`, `calendar:event.deleted`) são emitidos junto, com o envelope. Nada foi renomeado; a migração é aditiva. O `data` do catálogo usa os nomes do contrato (`eventId`, `startsAt`, `endsAt`, `attendeeIds`); `attendeeIds` sai como lista vazia nesta fase — `Person` é só uma referência (id, displayName, email?, telegramChatId?), sem pacote novo nem tela nova. Eventos `calendar:cancelled`, `calendar:occurrence_skipped`, `calendar:reminder_due` e `calendar:started` não fazem parte do catálogo e seguem com o payload legado.
+
+| Evento do catálogo | `data` mínimo |
+| --- | --- |
+| `calendar:event.created` | `eventId`, `title`, `startsAt`, `endsAt`, `attendeeIds`, `sourceTaskId?` |
+| `calendar:event.updated` | `eventId`, `changedFields`, `previous`, `current` |
+| `calendar:event.deleted` | `eventId`, `title` |
+
+### Bloqueios de foco a partir de tarefas
+
+Calendar assina `tasks:task.created` / `tasks:task.updated` (e, por compatibilidade, os legados `tasks:created` / `tasks:updated`). Quando uma tarefa tem `dueAt`, prioridade `normal` ou `high` (`medium` do Tasks conta como `normal`; `urgent` conta como `high`) e não está concluída, Calendar cria ou atualiza UM evento `kind: focus` que termina em `dueAt`, com duração padrão de 60 minutos, título `Foco: {title}` e `sourceTaskId` preenchido. Se a tarefa já tem `calendarEventId` — ou se já existe um bloqueio com o mesmo `sourceTaskId` — o bloqueio é atualizado, nunca duplicado. Tarefa concluída, cancelada ou deletada remove o bloqueio futuro; o bloqueio já iniciado fica no histórico.
+
+A ligação tarefa-evento vive em dois campos espelhados — `Task.calendarEventId` e `CalendarEvent.sourceTaskId` — preenchidos na mesma `correlationId`. O lado Calendar está neste pacote; o espelho `Task.calendarEventId` é preenchido pelo lado do Tasks, que consome `calendar:event.created`. Calendar nunca escreve no banco do Tasks.
+
+Reentrega do mesmo evento (mesma `idempotencyKey`) não cria bloqueio duplicado: a chave é registrada no modelo `IntegrationInbox` antes de produzir efeitos. O modelo compartilhado `CalendarEvent` tem `id`, `title`, `startsAt`, `endsAt`, `allDay`, `attendeeIds`, `location?`, `sourceTaskId?`, `kind` (`meeting` | `focus` | `prep` | `personal`), `originFlowId?`, `createdAt`, `updatedAt`.
+
+### Settings
+
+| Setting | Default | Env |
+| --- | --- | --- |
+| `allowFocusBlocks` | ligado (`true`) | `CALENDAR_ALLOW_FOCUS_BLOCKS` |
+| `focusBlockTitlePrefix` | `Foco: ` | `CALENDAR_FOCUS_BLOCK_TITLE_PREFIX` |
+| `focusBlockDurationMinutes` | `60` | `CALENDAR_FOCUS_BLOCK_DURATION_MINUTES` |
+
+Não há ainda no runtime um mecanismo de settings por pacote com UI/storage; os valores vivem como defaults em `lib/integration-settings.js`, com override por variável de ambiente. Os templates de Flows da Fase 2 carregam a sua própria configuração por Flow.
+
+### Por que o contrato vive dentro de cada pacote (e não num 4º pacote)
+
+O envelope, o catálogo e os tipos são idênticos nos três pacotes por convenção — mas hoje não existe no runtime um mecanismo de dependência compartilhada entre pacotes (cada pacote só importa `logos` e arquivos relativos). Um pacote separado de contratos não seria importável pelos pacotes sem mudar o carregador do runtime, e um pacote específico `tasks-calendar-flows` violaria o princípio de generalização. Quando o runtime suportar dependências compartilhadas, `lib/integration-envelope.js` (puro, sem dependências) é o módulo a extrair para um pacote generalizado de contratos, reutilizável por qualquer pacote. Fora da Fase 1: sync com Google Calendar/Gmail, pacote memory e templates de Flows.
+
 ## Key features
 
 - Multiple color-coded calendars. The first is created automatically as **Personal**.

@@ -59,4 +59,31 @@ model Event {
   // confirmed | cancelled. Cancelado continua listável (≠ delete, que é soft
   // delete e some da listagem).
   status      String   @default("confirmed")
+
+  // Fase 1 (integração Tasks + Calendar + Flows, especificação seção 4):
+  // modelo compartilhado CalendarEvent. kind: meeting | focus | prep |
+  // personal. sourceTaskId é o espelho de Task.calendarEventId — quem cria
+  // a ligação preenche os dois, na mesma correlationId. originFlowId marca
+  // registros criados por automação (regra anti-loop da especificação).
+  kind         String  @default("meeting")
+  sourceTaskId String?
+  originFlowId String?
+}
+
+// Fase 1: caixa de entrada de idempotência da integração. Cada evento do
+// catálogo consumido (tasks:task.*) é registrado pela sua idempotencyKey
+// ANTES de produzir efeitos duplicáveis; reentrega com a mesma chave é
+// ignorada. O resultado guarda o desfecho (created/updated/removed/...) e
+// o correlationId, para a cadeia ser auditável por correlationId.
+// Sem TTL nesta fase: a poda de chaves antigas fica para a Fase 3.
+model IntegrationInbox {
+  id             String @id @default(uuid())
+  idempotencyKey String
+  eventName      String
+  entityId       String?
+  correlationId  String?
+  receivedAt     String
+  result         String?
+
+  @@index([idempotencyKey])
 }
