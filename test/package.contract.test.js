@@ -34,6 +34,13 @@ test('Calendar uses a consistent package identity', async () => {
   assert.match(index, /catalogName: CATALOG_EVENTS\.created/);
   assert.match(index, /catalogName: CATALOG_EVENTS\.updated/);
   assert.match(index, /catalogName: CATALOG_EVENTS\.deleted/);
+  // Kernel anterior ao #83: o bus valida o payload contra o payloadSchema
+  // plano — o envelope seria recusado com `$.eventId is required`. O
+  // emissor despacha o `data` plano nesse kernel (HAS_KERNEL_ENVELOPE
+  // exportado por lib/kernel-events.js) e o envelope só com o kernel novo.
+  assert.match(index, /HAS_KERNEL_ENVELOPE/);
+  assert.match(index, /if \(!HAS_KERNEL_ENVELOPE\)/);
+  assert.match(index, /await dispatchEvent\(catalogName, data\)/);
   assert.match(index, /LEGACY_EVENTS\.created/);
   assert.match(index, /wireTaskSubscriptions\(\)/);
   assert.match(schema, /kind\s+String/);

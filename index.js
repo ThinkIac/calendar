@@ -20,7 +20,7 @@ import { getProxy, dispatchEvent, on } from 'logos';
 import { runAgentTask } from '../agent/host/logos/index.js';
 import {
   CATALOG_EVENTS, LEGACY_EVENTS, buildCanonicalEvent, eventAction,
-  fingerprint, idempotencyKeyFor,
+  fingerprint, HAS_KERNEL_ENVELOPE, idempotencyKeyFor,
 } from './lib/kernel-events.js';
 import { resolveIntegrationSettings } from './lib/integration-settings.js';
 import {
@@ -290,6 +290,17 @@ async function emitIntegrationEvent({ legacyName, catalogName, entityId, flatPay
   // acima já saiu; o canônico é pulado (nunca emitido vazio).
   if (catalogName.endsWith('.updated')
     && (!Array.isArray(data?.changedFields) || data.changedFields.length === 0)) return;
+  if (!HAS_KERNEL_ENVELOPE) {
+    // Kernel anterior ao #83 (ex.: o 2.0.0 implantado): o bus valida o
+    // payload despachado contra o payloadSchema plano do contrato — o
+    // envelope seria recusado com `$.eventId is required`. O `data` plano
+    // É o payload declarado no contrato (eventId, title, startsAt,
+    // endsAt, attendeeIds…), então é ele que sai no nome do catálogo
+    // nesse kernel. Consumidores de envelope não existem nele (não há
+    // getEventCatalog/emitDual), e o legado plano já saiu acima.
+    await dispatchEvent(catalogName, data);
+    return;
+  }
   await dispatchEvent(catalogName, buildCanonicalEvent({
     name: catalogName,
     entityId,
