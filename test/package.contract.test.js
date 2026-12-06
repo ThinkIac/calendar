@@ -18,15 +18,19 @@ test('Calendar uses a consistent package identity', async () => {
   assert.equal(pkg.manifest.menu.icon, undefined);
   assert.match(index, /getProxy\('calendar'\)/);
   // O nome legado continua existindo — agora via LEGACY_EVENTS, emitido por
-  // emitIntegrationEvent junto com o nome do catálogo (Fase 1). O literal
-  // 'calendar:created' vive em lib/integration-envelope.js e é coberto pelo
-  // teste de integração (Object.values(LEGACY_EVENTS)).
+  // emitIntegrationEvent junto com o nome do catálogo (Fase 1, contrato no
+  // kernel desde a Fase 3). O literal 'calendar:created' vive no catálogo
+  // selado do kernel e é coberto pelo teste de integração
+  // (Object.values(LEGACY_EVENTS)).
   assert.match(index, /LEGACY_EVENTS\.created/);
+  assert.match(index, /from '\.\/lib\/kernel-events\.js'/);
+  assert.doesNotMatch(index, /from '\.\/lib\/integration-envelope\.js'/);
   assert.match(index, /@register_tool calendar_createEvent/);
   assert.match(api, /const BASE = '\/calendar'/);
 
-  // Fase 1 (integração Tasks + Calendar + Flows): envelope comum nos nomes
-  // do catálogo, sem renomear os eventos legados, e modelo compartilhado.
+  // Fase 1 (integração Tasks + Calendar + Flows, contrato no kernel desde
+  // a Fase 3): envelope canônico nos nomes do catálogo, sem renomear os
+  // eventos legados, e modelo compartilhado.
   assert.match(index, /catalogName: CATALOG_EVENTS\.created/);
   assert.match(index, /catalogName: CATALOG_EVENTS\.updated/);
   assert.match(index, /catalogName: CATALOG_EVENTS\.deleted/);
