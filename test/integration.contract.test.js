@@ -13,10 +13,10 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 import {
-  CANONICAL_EVENT_CATALOG,
   EVENT_ENVELOPE_VERSION,
   buildCanonicalEvent,
   fingerprint,
+  getEventCatalog,
   idempotencyKeyFor,
   isCanonicalEnvelope,
   validateCanonicalEvent,
@@ -160,27 +160,30 @@ test('envelope: updated exige changedFields e espelha no topo', () => {
   );
 });
 
-test('envelope: catálogo e legados vêm do catálogo selado do kernel', () => {
-  assert.deepEqual(Object.values(CATALOG_EVENTS), [
+test('envelope: catálogo e legados vêm do catálogo do perfil no boot', () => {
+  // O catálogo dinâmico ordena pela ordem de registro no boot (ThinkIac/ThinkIac#83):
+  // a ordem NÃO é parte do contrato — compara por nome, sem depender da posição.
+  assert.deepEqual([...Object.values(CATALOG_EVENTS)].sort(), [
     'calendar:event.created',
-    'calendar:event.updated',
     'calendar:event.deleted',
+    'calendar:event.updated',
   ]);
-  assert.deepEqual(Object.values(LEGACY_EVENTS), [
+  assert.deepEqual([...Object.values(LEGACY_EVENTS)].sort(), [
     'calendar:created',
-    'calendar:updated',
     'calendar:deleted',
+    'calendar:updated',
   ]);
   // O catálogo é o do kernel, compartilhado com os outros pacotes — não uma
   // cópia local: inclui os eventos do Tasks e do Flows.
+  const catalogEntries = getEventCatalog().entries();
   for (const name of Object.values(CATALOG_EVENTS)) {
-    const entry = CANONICAL_EVENT_CATALOG.find((e) => e.name === name);
-    assert.ok(entry, `${name} está no catálogo selado`);
+    const entry = catalogEntries.find((e) => e.name === name);
+    assert.ok(entry, `${name} está no catálogo do perfil`);
     assert.equal(entry.package, 'calendar');
     assert.equal(entry.legacy, LEGACY_EVENTS[entry.action]);
   }
-  assert.ok(CANONICAL_EVENT_CATALOG.some((e) => e.name === 'tasks:task.created'));
-  assert.ok(CANONICAL_EVENT_CATALOG.some((e) => e.name === 'flows:execution.failed'));
+  assert.ok(catalogEntries.some((e) => e.name === 'tasks:task.created'));
+  assert.ok(catalogEntries.some((e) => e.name === 'flows:execution.failed'));
 });
 
 /* ───────── Settings ───────── */

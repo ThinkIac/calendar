@@ -7,6 +7,62 @@
   "dependencies": {
     "logos": "*"
   },
+  "runtime": {
+    "provides": {
+      "events": [
+        "calendar:event.created",
+        "calendar:event.deleted",
+        "calendar:event.updated"
+      ],
+      "eventSchemas": {
+        "calendar:event.created": {
+          "schemaVersion": 1,
+          "semantic": "signal",
+          "dataClassification": "internal",
+          "payloadSchema": {
+            "type": "object",
+            "required": ["eventId", "title", "startsAt", "endsAt", "attendeeIds"],
+            "properties": {
+              "eventId": {},
+              "title": {},
+              "startsAt": {},
+              "endsAt": {},
+              "attendeeIds": {},
+              "sourceTaskId": {}
+            }
+          }
+        },
+        "calendar:event.deleted": {
+          "schemaVersion": 1,
+          "semantic": "signal",
+          "dataClassification": "internal",
+          "payloadSchema": {
+            "type": "object",
+            "required": ["eventId", "title"],
+            "properties": {
+              "eventId": {},
+              "title": {}
+            }
+          }
+        },
+        "calendar:event.updated": {
+          "schemaVersion": 1,
+          "semantic": "signal",
+          "dataClassification": "internal",
+          "payloadSchema": {
+            "type": "object",
+            "required": ["eventId", "changedFields", "previous", "current"],
+            "properties": {
+              "eventId": {},
+              "changedFields": {},
+              "previous": {},
+              "current": {}
+            }
+          }
+        }
+      }
+    }
+  },
   "manifest": {
     "name": "Calendar",
     "iconPreset": { "pack": "lucide", "name": "Calendar" },
